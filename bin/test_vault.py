@@ -10,7 +10,7 @@ import celephais_vault as v  # noqa: E402
 
 # A small N keeps the check fast; the real default is 1<<15.
 FAST = {"name": "scrypt", "n": 1 << 12, "r": 8, "p": 1}
-SECRETS = {"CORE_URL": "http://100.64.0.1:8080", "CORE_TOKEN": "abc123", "RDP_USER": "max"}
+SECRETS = {"CORE_URL": "http://100.64.0.1:8080", "CORE_TOKEN": "abc123", "RDP_USER": "guest"}
 
 tmp = pathlib.Path(tempfile.mkdtemp())
 path = tmp / "celephais.vault"

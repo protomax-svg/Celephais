@@ -309,17 +309,18 @@ for written in ("", "0", "no", "off", "maybe"):
 gate.CFG.clear()
 assert gate.flag("ONE_MONITOR") is False, "nothing written at all"
 
-# Each Realm has its own account: `work` is served by `workrealm`, `personal`
-# by `max`. A shared RDP_USER would be wrong for one of them, and the Realm
-# answers LOGON_FAILURE, which reads exactly like a bad password.
+# Each Realm has its own account. A shared RDP_USER would be wrong for all but
+# one of them, and the Realm answers LOGON_FAILURE, which reads exactly like a
+# bad password.
 gate.CFG.clear()
 gate.CFG.update({"RDP_USER": "shared", "RDP_PASSWORD": "shared-pw",
                  "RDP_USER_WORK": "workrealm", "RDP_PASSWORD_WORK": "work-pw"})
 assert gate.realm_login("work") == ("workrealm", "work-pw"), gate.realm_login("work")
 assert gate.realm_login("personal") == ("shared", "shared-pw"), gate.realm_login("personal")
 gate.CFG.clear()
-import getpass  # noqa: E402
-assert gate.realm_login("work") == (getpass.getuser(), ""), "no keys: fall back to this user"
+# Nothing in the vault means nothing in the box. The local login name used to
+# stand in, and it is the wrong account on every Realm but one.
+assert gate.realm_login("work") == ("", ""), gate.realm_login("work")
 gate.CFG.clear()
 
 # A trusted machine may keep the vault key in a file. No file named, or a

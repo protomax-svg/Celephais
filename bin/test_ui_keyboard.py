@@ -99,6 +99,20 @@ try:
         app.root.update()
         time.sleep(0.03)
 
+    # The keys must arrive in the password box, not at the bare window. The
+    # focus grab used to end on the toplevel itself: X sent every key to the
+    # overlay, Tk handed them to no field, and this test typed ''.
+    assert isinstance(app.root.focus_get(), tkinter.Entry), (
+        f"the keyboard is not in a field: {app.root.focus_get()}")
+
+    # Under XWayland the first key a test client fakes is now and then spent
+    # switching to the XTest device's keymap and reaches nobody, so a word
+    # typed straight away can lose its first letter. A Shift press costs
+    # nothing and takes that hit instead.
+    press("Shift_L")
+    time.sleep(0.1)
+    app.root.update()
+
     # Hold the keyboard for the whole word, not just at the start. A
     # fullscreen window next door can take it back between two keys, and a
     # letter typed into something else is not evidence about anything.

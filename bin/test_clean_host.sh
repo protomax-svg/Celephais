@@ -45,7 +45,7 @@ v.save(pathlib.Path(sys.argv[1]) / "celephais.vault", os.environ["PASSWORD"],
        {"CORE_URL": os.environ["CORE_URL"], "CORE_TOKEN": os.environ["CORE_TOKEN"],
         "TS_AUTH_CLIENT_SECRET": os.environ["TS_CRED"],
         "TS_TAGS": os.environ.get("TS_TAGS", ""), "TS_HOSTNAME": os.environ["NODE"],
-        "RDP_USER": os.environ.get("RDP_USER", "max")})
+        **({"RDP_USER": os.environ["RDP_USER"]} if os.environ.get("RDP_USER") else {})})
 PYEOF
 echo "staged: the binary and a vault holding the tailnet key"
 

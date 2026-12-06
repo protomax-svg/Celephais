@@ -43,6 +43,7 @@ overlay never freezes.
   release(name, say, confirmed)
                           -> takes the RTX and the monitors back off it
 """
+import math
 import os
 import queue
 import re
@@ -50,12 +51,102 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
+import tkinter.font as tkfont
 
 import celephais_net                 # for redact(), below
 
-BG, FG, DIM, ACCENT = "#07080a", "#e8e6e3", "#6b7280", "#7dd3fc"
-BAD = "#f87171"
-FONT = "TkDefaultFont"
+# --- the look ------------------------------------------------------------
+# The soft graphite of TS-Drop, kept dark and kept flat. One colour for the
+# ground; cards and fields are a faint lift off it with a hairline round them;
+# every control is a pill; and one inverted pill per screen marks the thing the
+# screen is for - unlock, open, go on. Small print is monospace. Colour only
+# ever sits beside a word: the dot by a Realm, a refusal in brick red.
+BG = "#131416"
+FG = "#f2f2f0"
+WHITE = "#ffffff"
+INV, ON_INV = "#ecebe8", "#141414"
+BAD, OK, WARN = "#d9a19a", "#a8c59a", "#d6c07f"
+
+SANS = ("Inter", "Inter Variable", "Segoe UI Variable Text", "Segoe UI",
+        "Noto Sans", "Cantarell", "DejaVu Sans")
+MONO = ("JetBrains Mono", "JetBrainsMono Nerd Font", "JetBrainsMono NF",
+        "Cascadia Mono", "Consolas", "Noto Sans Mono", "DejaVu Sans Mono")
+
+
+def _rgb(colour):
+    return tuple(int(colour[i:i + 2], 16) for i in (1, 3, 5))
+
+
+def _hex(rgb):
+    return "#%02x%02x%02x" % tuple(max(0, min(255, round(v))) for v in rgb)
+
+
+def mix(a, b, amount):
+    """`amount` of colour b laid over colour a, as one solid colour.
+
+    Tk has no translucency, so a "4% white" card is worked out here against
+    whatever it sits on.
+    """
+    return _hex(tuple(x + (y - x) * amount for x, y in zip(_rgb(a), _rgb(b))))
+
+
+DIM = mix(BG, FG, .64)
+FAINT = mix(BG, FG, .42)
+
+
+def lift(ground, amount):
+    """A surface `amount` lighter than the ground it sits on."""
+    return mix(ground, WHITE, amount)
+
+
+def rounded(width, height, radius, fill, border, outer, ring=None, margin=0,
+            stroke=1.0):
+    """The pixels of a smooth rounded rectangle, ready for PhotoImage.put.
+
+    Tk's canvas draws no smooth edges on X11 or Windows, and a pill with
+    stair-stepped ends looks broken, so shapes are painted here instead: each
+    edge pixel is mixed by how much of it the shape covers. The image is
+    opaque - it is painted onto `outer`, the colour it will sit on - so nothing
+    needs alpha. `ring` is a soft halo in the margin, which is how focus shows.
+
+    Only one corner is worked out. Past the corner every row (and column) is
+    the same as the last one in it, and the other three corners are mirrors.
+    """
+    full_w, full_h = width + 2 * margin, height + 2 * margin
+    radius = max(1.5, min(radius, width / 2, height / 2))
+    cx, cy = full_w / 2, full_h / 2
+    hx, hy = width / 2 - radius, height / 2 - radius
+    f, b, o = _rgb(fill), _rgb(border or fill), _rgb(outer)
+    g = _rgb(ring) if ring else None
+
+    def lerp(p, q, t):
+        return (p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t,
+                p[2] + (q[2] - p[2]) * t)
+
+    def pixel(x, y):
+        qx = abs(x + .5 - cx) - hx
+        qy = abs(y + .5 - cy) - hy
+        d = (math.hypot(max(qx, 0), max(qy, 0)) + min(max(qx, qy), 0)
+             - radius)                     # signed distance to the edge
+        ground = o
+        if g and d < margin + .5:
+            ground = lerp(o, g, min(1.0, margin + .5 - d))
+        cover = .5 - d
+        if cover <= 0:
+            return _hex(ground)
+        inside = lerp(b, f, max(0.0, min(1.0, -d - stroke + .5)))
+        return _hex(lerp(ground, inside, min(1.0, cover)))
+
+    half_w, half_h = (full_w + 1) // 2, (full_h + 1) // 2
+    edge = math.ceil(margin + radius)
+    kx, ky = min(edge, half_w - 1), min(edge, half_h - 1)
+    corner = [[pixel(x, y) for x in range(kx + 1)] for y in range(ky + 1)]
+    rows = []
+    for y in range(full_h):
+        line = corner[min(y, full_h - 1 - y, ky)]
+        rows.append("{" + " ".join(line[min(x, full_w - 1 - x, kx)]
+                                   for x in range(full_w)) + "}")
+    return " ".join(rows)
 
 
 def reason(error):
@@ -160,6 +251,14 @@ class Overlay:
         # text would come out tiny. Scaling puts the sizes back.
         self.root.tk.call("tk", "scaling",
                           self.root.winfo_fpixels("1i") / 72.0)
+        # Shapes and type are laid out in pixels at 96 dpi and grown with the
+        # screen, so a 150% Windows laptop gets the same proportions.
+        self.scale = max(1.0, self.root.winfo_fpixels("1i") / 96.0)
+        families = set(tkfont.families(self.root))
+        self.sans = next((f for f in SANS if f in families), "TkDefaultFont")
+        self.mono = next((f for f in MONO if f in families), "TkFixedFont")
+        self.shapes = {}           # painted pills and cards, shared by every window
+        self.focus_ticket = 0      # which claim_focus run is the current one
         self.root.title("Celephais")
         # None means "wherever you are": one window, no placing, which is the
         # fallback on a host that will not report its monitors.
@@ -194,7 +293,7 @@ class Overlay:
         self.root.after(80, self._drain)
 
     # --- plumbing -------------------------------------------------------
-    def claim_focus(self, tries=8):
+    def claim_focus(self, tries=8, ticket=None):
         """Point every window at its own entry, then ask for the keyboard.
 
         Tk keeps a separate focus for each toplevel. The manager hands the
@@ -206,7 +305,24 @@ class Overlay:
 
         Asking is repeated for about a second, because a desktop that was busy
         starting something else can take a moment to settle.
+
+        The keyboard is forced onto the entry itself, never onto the window.
+        `focus -force` on a toplevel makes the toplevel the focus, so the old
+        `root.focus_force()` after the entries undid them: keys went to the
+        bare window, and nothing could be typed until a field was clicked.
+        And an entry somebody has already clicked into is left alone. The
+        repeats used to put the cursor back in the password box for a second
+        after the sign-in screen appeared, so a click on the username box in
+        that second was taken away again and had to be made twice.
+
+        Each call starts a new run and ends any older one, so a run left over
+        from the screen before cannot reach into this one.
         """
+        if ticket is None:
+            self.focus_ticket += 1
+            ticket = self.focus_ticket
+        elif ticket != self.focus_ticket:
+            return
         try:
             if self.root.state() == "withdrawn" or self.aside:
                 # Stepped aside, the overlay is still mapped: without this a
@@ -214,13 +330,30 @@ class Overlay:
                 # keyboard back from the remote desktop a moment after it
                 # opened.
                 return
+            lead = None
             for widget in self.focus_widgets:
-                widget.focus_set()                # per window, not per app
-            self.root.focus_force()               # prefer the primary monitor
+                window = widget.winfo_toplevel()
+                chosen = self.chosen_entry(window)
+                if chosen is None:
+                    widget.focus_set()            # per window, not per app
+                    chosen = widget
+                if window is self.root:
+                    lead = chosen
+            (lead or self.root).focus_force()     # prefer the primary monitor
         except tk.TclError:                       # window already gone
             return
         if tries:
-            self.root.after(150, self.claim_focus, tries - 1)
+            self.root.after(150, self.claim_focus, tries - 1, ticket)
+
+    def chosen_entry(self, window):
+        """The entry on that window the cursor was last put in, if it is
+        still there; None when nobody has picked one."""
+        try:
+            widget = self.root.nametowidget(
+                str(self.root.tk.call("focus", "-lastfor", window)))
+        except (KeyError, tk.TclError):
+            return None
+        return widget if isinstance(widget, tk.Entry) else None
 
     def hide(self):
         """Get out of the way of a child window, such as the RDP client."""
@@ -328,19 +461,148 @@ class Overlay:
                 child.destroy()
 
     # --- widgets --------------------------------------------------------
-    def label(self, parent, text, size=14, colour=FG, pady=4):
-        widget = tk.Label(parent, text=text, bg=BG, fg=colour, font=(FONT, size))
-        widget.pack(pady=pady)
+    # Every control is a real Tk widget - a Button you can invoke, an Entry
+    # you can type in - with a painted pill behind it. Nothing is drawn on a
+    # canvas and hit-tested by hand, so the keyboard, Tab and the checks in
+    # test_ui all see ordinary widgets.
+    def px(self, value):
+        return int(round(value * self.scale))
+
+    def pad(self, value):
+        if isinstance(value, (tuple, list)):
+            return tuple(self.px(v) for v in value)
+        return self.px(value)
+
+    def font(self, size, mono=False):
+        """Sizes are pixels at 96 dpi; a negative size is pixels to Tk."""
+        return (self.mono if mono else self.sans, -self.px(size))
+
+    def shape(self, width, height, fill, border, outer, radius=None, ring=None,
+              margin=0):
+        """A painted rounded rectangle as a PhotoImage, made once and kept.
+
+        The cache also keeps the images alive: Tk drops an image whose last
+        Python reference goes, and the widget showing it goes blank.
+        """
+        if radius is None:
+            radius = height / 2                     # a pill
+        key = (width, height, fill, border, outer, radius, ring, margin)
+        image = self.shapes.get(key)
+        if image is None:
+            image = tk.PhotoImage(master=self.root, width=width + 2 * margin,
+                                  height=height + 2 * margin)
+            image.put(rounded(width, height, radius, fill, border, outer,
+                              ring, margin))
+            self.shapes[key] = image
+        return image
+
+    def label(self, parent, text, size=14, colour=FG, pady=4, mono=False,
+              wrap=0, anchor=None, padx=0):
+        widget = tk.Label(parent, text=text, bg=parent.cget("bg"), fg=colour,
+                          font=self.font(size, mono), justify="center",
+                          wraplength=self.px(wrap) if wrap else 0)
+        widget.pack(pady=self.pad(pady), anchor=anchor, padx=self.pad(padx))
         return widget
 
-    def button(self, parent, text, command, accent=False):
-        return tk.Button(parent, text=text, command=command,
-                         bg=BG, fg=ACCENT if accent else FG,
-                         activebackground="#15181d", activeforeground=FG,
-                         relief="flat", bd=0, padx=16, pady=6,
-                         highlightthickness=1,
-                         highlightbackground=ACCENT if accent else DIM,
-                         font=(FONT, 11))
+    def kicker(self, pane, text):
+        """The small mono line above a title: where you are."""
+        return self.label(pane, text, 12, FAINT, pady=(0, 6), mono=True)
+
+    def title(self, pane, text, pady=(0, 6)):
+        return self.label(pane, text, 28, FG, pady=pady)
+
+    def note(self, pane, text, colour=DIM, pady=(0, 18)):
+        return self.label(pane, text, 13.5, colour, pady=pady, wrap=560)
+
+    def status(self, pane, text, colour=DIM, pady=(12, 0)):
+        """The line that says what is happening, or what went wrong."""
+        return self.label(pane, text, 12, colour, pady=pady, mono=True, wrap=560)
+
+    def caption(self, pane, text):
+        """A field's name, lined up with the text inside the field below it
+        however wide the rest of the screen is."""
+        surface = pane.cget("bg")
+        row = tk.Frame(pane, bg=surface, height=self.px(26),
+                       width=self.px(self.FIELD_W + 2 * self.HALO))
+        row.pack_propagate(False)
+        row.pack()
+        widget = tk.Label(row, text=text, bg=surface, fg=FAINT,
+                          font=self.font(11, mono=True))
+        widget.pack(side="left", anchor="s", padx=(self.px(self.FIELD_INSET), 0))
+        return widget
+
+    FIELD_W, FIELD_H, FIELD_INSET, HALO = 340, 42, 21, 3
+
+    def button(self, parent, text, command, accent=False, wide=False,
+               small=False, ghost=False, fit=()):
+        """A pill button. `accent` is the inverted one, the thing the screen
+        is for; `ghost` is bare text, for leave and back; `fit` names other
+        texts this button will later carry, so it is drawn wide enough."""
+        outer = parent.cget("bg")
+        size = 12 if ghost else 12.5 if small else 13.5
+        font = self.font(size, mono=ghost)
+        widget = tk.Button(parent, text=text, command=command, font=font,
+                           bg=outer, activebackground=outer, bd=0,
+                           relief="flat", overrelief="flat",
+                           highlightthickness=0, cursor="hand2", takefocus=1)
+        if ghost:
+            widget.config(fg=FAINT, activeforeground=FG,
+                          padx=self.px(10), pady=self.px(6))
+            looks = None
+        else:
+            measure = tkfont.Font(root=self.root, font=font).measure
+            height = self.px(30 if small else self.FIELD_H if wide else 36)
+            width = (self.px(self.FIELD_W) if wide else
+                     max(measure(t) for t in (text, *fit))
+                     + self.px(28 if small else 36))
+            halo = self.px(self.HALO)
+            if accent:
+                fill, hover, border = INV, mix(INV, WHITE, .55), INV
+                ink, focus = ON_INV, INV
+            else:
+                fill, hover = lift(outer, .045), lift(outer, .09)
+                border, ink, focus = lift(outer, .14), FG, lift(outer, .5)
+            ring = lift(outer, .1)
+            looks = {
+                "rest": self.shape(width, height, fill, border, outer,
+                                   margin=halo),
+                "hover": self.shape(width, height, hover, border, outer,
+                                    margin=halo),
+                "focus": self.shape(width, height, fill, focus, outer,
+                                    ring=ring, margin=halo),
+            }
+            widget.config(image=looks["rest"], compound="center", fg=ink,
+                          activeforeground=ink, padx=0, pady=0)
+        self._respond(widget, looks)
+        return widget
+
+    def _respond(self, widget, looks):
+        """Hover and keyboard focus for a pill: swap its painting, and let
+        Return press it as well as Space."""
+        state = {"hover": False, "focus": False}
+
+        def paint():
+            try:
+                if looks is None:
+                    widget.config(fg=FG if state["hover"] or state["focus"]
+                                  else FAINT)
+                else:
+                    widget.config(image=looks["focus"] if state["focus"] else
+                                  looks["hover"] if state["hover"] else
+                                  looks["rest"])
+            except tk.TclError:                   # gone with its screen
+                pass
+
+        def mark(key, value):
+            state[key] = value
+            paint()
+
+        widget.bind("<Enter>", lambda _e: mark("hover", True), add="+")
+        widget.bind("<Leave>", lambda _e: mark("hover", False), add="+")
+        widget.bind("<FocusIn>", lambda _e: mark("focus", True), add="+")
+        widget.bind("<FocusOut>", lambda _e: mark("focus", False), add="+")
+        widget.bind("<Return>", lambda _e: widget.invoke())
+        widget.bind("<KP_Enter>", lambda _e: widget.invoke())
 
     @staticmethod
     def say_on(widgets, text, colour=DIM):
@@ -351,33 +613,105 @@ class Overlay:
             except tk.TclError:
                 pass
 
-    def secret_field(self, pane, variable, entries, eyes, on_return):
-        """A hidden entry plus the button that reveals it.
+    def field(self, pane, variable, entries, on_return, secret=False,
+              eyes=None):
+        """An entry inside a pill. Clicking anywhere on the pill puts the
+        cursor in it, and the pill lights up while it has the keyboard.
+
+        The entry stays a direct child of the pane and is only placed over
+        the painting, so each monitor's copy is found the same way as before.
+        """
+        outer = pane.cget("bg")
+        width, height = self.px(self.FIELD_W), self.px(self.FIELD_H)
+        halo, inset = self.px(self.HALO), self.px(self.FIELD_INSET - self.HALO)
+        fill = lift(outer, .04)
+        rest = self.shape(width, height, fill, lift(outer, .14), outer,
+                          margin=halo)
+        lit = self.shape(width, height, fill, lift(outer, .5), outer,
+                         ring=lift(outer, .08), margin=halo)
+        back = tk.Label(pane, image=rest, bd=0, bg=outer, highlightthickness=0,
+                        cursor="xterm")
+        back.pack()
+        entry = tk.Entry(pane, textvariable=variable,
+                         show="•" if secret else "", font=self.font(15),
+                         bg=fill, fg=FG, disabledbackground=fill,
+                         disabledforeground=DIM, readonlybackground=fill,
+                         insertbackground=FG,
+                         insertwidth=max(1, self.px(1.5)),
+                         selectbackground=lift(fill, .2), selectforeground=FG,
+                         relief="flat", bd=0, highlightthickness=0)
+        room = self.px(52) if secret else 0
+        entry.place(in_=back, x=halo + inset, rely=.5, anchor="w",
+                    width=width - 2 * inset - room)
+        entry.bind("<Return>", on_return)
+        entry.bind("<KP_Enter>", on_return)
+        entry.bind("<FocusIn>", lambda _e: back.config(image=lit), add="+")
+        entry.bind("<FocusOut>", lambda _e: back.config(image=rest), add="+")
+
+        def to_entry(_event):
+            entry.focus_set()
+            entry.icursor("end")
+        back.bind("<Button-1>", to_entry)
+        entries.append(entry)
+        if secret:
+            self.eye(pane, back, fill, halo, entries, eyes)
+        return entry
+
+    def eye(self, pane, back, fill, halo, entries, eyes):
+        """The show/hide switch at the end of a hidden field.
 
         Revealing matters: three keyboard layouts on one machine is normal
         here, and a password typed under the wrong one looks exactly like a
         password typed wrong. Every monitor's copies share one list, so the
-        eye works whichever copy you click.
+        eye works whichever copy you click. It takes no focus, so Tab goes
+        from field to field and on to the button.
         """
-        entry = tk.Entry(pane, show="•", width=26, justify="center",
-                         textvariable=variable, bg="#101317", fg=FG,
-                         insertbackground=FG, relief="flat", font=(FONT, 16))
-        entry.pack(ipady=8, pady=6)
-        entry.bind("<Return>", on_return)
-        entry.bind("<Button-1>", lambda e: e.widget.focus_set())
-        entries.append(entry)
-
         def reveal():
             hidden = bool(entries[0].cget("show"))
             for widget in entries:
-                widget.config(show="" if hidden else "\u2022")
+                widget.config(show="" if hidden else "•")
             for widget in eyes:
-                widget.config(text="hide the key" if hidden else "show the key")
+                widget.config(text="hide" if hidden else "show")
 
-        eye = self.button(pane, "show the key", reveal)
-        eye.pack(pady=(8, 0))
+        eye = tk.Button(pane, text="show", command=reveal,
+                        font=self.font(11.5, mono=True), fg=FAINT,
+                        activeforeground=FG, bg=fill, activebackground=fill,
+                        bd=0, relief="flat", overrelief="flat",
+                        highlightthickness=0, padx=self.px(4), pady=0,
+                        cursor="hand2", takefocus=0)
+        eye.place(in_=back, relx=1, x=-(halo + self.px(14)), rely=.5,
+                  anchor="e")
+        eye.bind("<Enter>", lambda _e: eye.config(fg=FG), add="+")
+        eye.bind("<Leave>", lambda _e: eye.config(fg=FAINT), add="+")
         eyes.append(eye)
-        return entry
+        return eye
+
+    def card(self, parent, fill_in, pad=(20, 6)):
+        """A rounded card with a hairline round it. `fill_in(inner)` puts
+        the rows in; the card is painted to fit once they are there."""
+        outer = parent.cget("bg")
+        fill = lift(outer, .045)
+        holder = tk.Frame(parent, bg=outer)
+        inner = tk.Frame(holder, bg=fill)
+        fill_in(inner)
+        side, top = self.pad(pad)
+        # The rows sit at least a corner's width in from the sides, so their
+        # square edges never reach the rounding.
+        inner.pack(padx=side, pady=top)
+        holder.update_idletasks()
+        width = inner.winfo_reqwidth() + 2 * side
+        height = inner.winfo_reqheight() + 2 * top
+        back = tk.Label(holder, bd=0, bg=outer, highlightthickness=0,
+                        image=self.shape(width, height, fill, lift(outer, .085),
+                                         outer, radius=min(side, self.px(18))))
+        back.place(x=0, y=0)
+        back.lower()
+        return holder
+
+    def rule(self, parent, row, span):
+        """A hairline between two rows of a card."""
+        tk.Frame(parent, bg=lift(parent.cget("bg"), .06), height=1
+                 ).grid(row=row, column=0, columnspan=span, sticky="ew")
 
     # --- screens --------------------------------------------------------
     def ask_password(self, message=None):
@@ -386,12 +720,12 @@ class Overlay:
         entries, status, eyes = [], [], []
 
         for pane in self.panes:
-            self.label(pane, "CELEPHAIS", 30, FG, pady=0)
-            self.label(pane, "insert the key", 12, DIM, pady=(2, 18))
-            self.secret_field(pane, self.password, entries, eyes,
-                              lambda _e: submit())
-            status.append(self.label(pane, message or "", 11,
-                                     BAD if message else DIM))
+            self.kicker(pane, "celephais")
+            self.title(pane, "insert the key", pady=(0, 22))
+            self.field(pane, self.password, entries, lambda _e: submit(),
+                       secret=True, eyes=eyes)
+            status.append(self.status(pane, message or "",
+                                      BAD if message else DIM))
 
         def submit(_event=None):
             password = self.password.get()
@@ -409,9 +743,11 @@ class Overlay:
                 self.show_realms()
 
         for pane in self.panes:
-            self.button(pane, "unlock", submit, accent=True).pack(pady=14)
-            self.button(pane, "leave", self.leave).pack()
-            self.label(pane, "or press Esc", 9, DIM, pady=(10, 0))
+            self.button(pane, "unlock", submit, accent=True, wide=True
+                        ).pack(pady=self.pad((14, 0)))
+            self.button(pane, "leave", self.leave, ghost=True
+                        ).pack(pady=self.pad((8, 0)))
+            self.label(pane, "or press Esc", 11, FAINT, pady=0, mono=True)
 
         self.submit = submit            # the hidden self-check calls this
         self.focus_widgets = entries
@@ -436,6 +772,13 @@ class Overlay:
             except tk.TclError:                   # that screen is gone already
                 pass
 
+    @staticmethod
+    def power_colour(realm):
+        if realm.get("error"):
+            return BAD
+        return {"READY": OK, "BOOTING": WARN, "ASLEEP": WARN}.get(
+            realm.get("power"), FAINT)
+
     def show_realms(self, note=""):
         self.clear()
         if self.one_monitor is None:
@@ -444,15 +787,22 @@ class Overlay:
         tables, status = [], []
         self.monitor_switches = []
         for pane in self.panes:
-            self.label(pane, "choose an environment", 20, FG, pady=(0, 16))
+            self.kicker(pane, "celephais")
+            self.title(pane, "choose a realm", pady=(0, 18))
             rows = tk.Frame(pane, bg=BG)
             rows.pack()
             tables.append(rows)
-            status.append(self.label(pane, note, 11, DIM, pady=(18, 0)))
-            switch = self.button(pane, self.monitor_text(), self.flip_monitors)
-            switch.pack(pady=(12, 0))
+            status.append(self.status(pane, note, pady=(14, 0)))
+            foot = tk.Frame(pane, bg=BG)
+            foot.pack(pady=self.pad((14, 0)))
+            switch = self.button(foot, self.monitor_text(), self.flip_monitors,
+                                 small=True,
+                                 fit=("remote desktop: one monitor",
+                                      "remote desktop: every monitor"))
+            switch.pack(side="left")
             self.monitor_switches.append(switch)
-            self.button(pane, "leave", self.leave).pack(pady=(14, 0))
+            self.button(foot, "leave", self.leave, ghost=True
+                        ).pack(side="left", padx=self.pad((10, 0)))
 
         def refresh(realms, error):
             if error:
@@ -460,61 +810,82 @@ class Overlay:
                 return
             self.say_on(status, note)
             for rows in tables:
-                for index, realm in enumerate(realms):
-                    seat = "  ● on the monitors" if realm.get("seat") else ""
-                    # A Realm Proxmox cannot answer for says only "error" in a
-                    # column this narrow, which tells nobody anything.
-                    trouble = realm.get("error")
-                    tk.Label(rows, text=realm["realm"], bg=BG, fg=FG,
-                             font=(FONT, 15), anchor="w", width=12
-                             ).grid(row=index, column=0, sticky="w", pady=6)
-                    tk.Label(rows, text=f"{realm['power'].lower()}{seat}", bg=BG,
-                             fg=BAD if trouble else DIM, font=(FONT, 11),
-                             anchor="w", width=22
-                             ).grid(row=index, column=1, sticky="w", padx=10)
-                    if trouble:
-                        tk.Label(rows, text=trouble, bg=BG, fg=BAD, anchor="w",
-                                 font=(FONT, 10), wraplength=520, justify="left"
-                                 ).grid(row=index, column=2, columnspan=5,
-                                        sticky="w", padx=5)
-                        continue
-                    name = realm["realm"]
-                    # One row shows only what makes sense for that Realm right
-                    # now: no parking what is not running, no taking monitors
-                    # back off a Realm that does not hold them.
-                    offered = {"open_remote": ("open here", True),
-                               "take_seat": ("use the monitors", False)}
-                    if realm["power"] == "READY":
-                        offered["park"] = ("park", False)
-                    # Anything running can be stopped, whatever it looks like
-                    # from here. Offering stop only when READY left a Realm
-                    # that never got there - asleep, or with no remote desktop
-                    # - holding the monitors with no way to get them back.
-                    if realm["power"] in ("READY", "BOOTING", "ASLEEP"):
-                        offered["stop"] = ("stop", False)
-                    if realm.get("seat"):
-                        offered["release"] = ("give the monitors back", False)
-                    # Only a Realm that is up can be asked: the choice is kept
-                    # inside the guest, and the agent answers for nobody when
-                    # the VM is off.
-                    if realm["power"] == "READY":
-                        offered["desktop"] = ("desktop", False)
-                    # A fixed column per action, so the same button sits under
-                    # the same button on every row.
-                    for column, action in enumerate(("open_remote", "take_seat",
-                                                     "park", "stop", "release",
-                                                     "desktop"),
-                                                    start=2):
-                        if action not in offered:
-                            continue
-                        text, accent = offered[action]
-                        self.button(rows, text,
-                                    lambda n=name, a=action: self.go(a, n),
-                                    accent=accent).grid(row=index, column=column,
-                                                        padx=5, sticky="w")
+                if not rows.winfo_exists():       # the screen moved on meanwhile
+                    continue
+                self.card(rows, lambda inner: self.realm_rows(inner, realms)
+                          ).pack()
 
         self.say_on(status, "reading the realms…")
         self.work(self.hooks["realms"], refresh)
+
+    def realm_rows(self, inner, realms):
+        surface = inner.cget("bg")
+        if not realms:
+            tk.Label(inner, text="no realms yet", bg=surface, fg=FAINT,
+                     font=self.font(13.5)).grid(row=0, column=0,
+                                                pady=self.px(14))
+            return
+        inner.grid_columnconfigure(1, minsize=self.px(110))
+        inner.grid_columnconfigure(2, minsize=self.px(200))
+        for index, realm in enumerate(realms):
+            row = index * 2
+            if index:
+                self.rule(inner, row - 1, 9)
+            seat = " · on the monitors" if realm.get("seat") else ""
+            # A Realm Proxmox cannot answer for says only "error" in a column
+            # this narrow, which tells nobody anything.
+            trouble = realm.get("error")
+            tk.Label(inner, text="●", bg=surface,
+                     fg=self.power_colour(realm), font=self.font(12)
+                     ).grid(row=row, column=0, padx=self.pad((0, 12)),
+                            pady=self.px(12))
+            tk.Label(inner, text=realm["realm"], bg=surface, fg=FG,
+                     font=self.font(15), anchor="w"
+                     ).grid(row=row, column=1, sticky="w")
+            tk.Label(inner, text=f"{realm['power'].lower()}{seat}", bg=surface,
+                     fg=BAD if trouble else FAINT, font=self.font(12, mono=True),
+                     anchor="w"
+                     ).grid(row=row, column=2, sticky="w", padx=self.pad((12, 12)))
+            if trouble:
+                tk.Label(inner, text=trouble, bg=surface, fg=BAD, anchor="w",
+                         font=self.font(12, mono=True),
+                         wraplength=self.px(480), justify="left"
+                         ).grid(row=row, column=3, columnspan=6, sticky="w",
+                                padx=self.px(4))
+                continue
+            name = realm["realm"]
+            # One row shows only what makes sense for that Realm right now: no
+            # parking what is not running, no taking monitors back off a Realm
+            # that does not hold them.
+            offered = {"open_remote": ("open here", True),
+                       "take_seat": ("use the monitors", False)}
+            if realm["power"] == "READY":
+                offered["park"] = ("park", False)
+            # Anything running can be stopped, whatever it looks like from
+            # here. Offering stop only when READY left a Realm that never got
+            # there - asleep, or with no remote desktop - holding the monitors
+            # with no way to get them back.
+            if realm["power"] in ("READY", "BOOTING", "ASLEEP"):
+                offered["stop"] = ("stop", False)
+            if realm.get("seat"):
+                offered["release"] = ("give the monitors back", False)
+            # Only a Realm that is up can be asked: the choice is kept inside
+            # the guest, and the agent answers for nobody when the VM is off.
+            if realm["power"] == "READY":
+                offered["desktop"] = ("desktop", False)
+            # A fixed column per action, so the same button sits under the
+            # same button on every row.
+            for column, action in enumerate(("open_remote", "take_seat", "park",
+                                             "stop", "release", "desktop"),
+                                            start=3):
+                if action not in offered:
+                    continue
+                text, accent = offered[action]
+                self.button(inner, text,
+                            lambda n=name, a=action: self.go(a, n),
+                            accent=accent, small=True
+                            ).grid(row=row, column=column, padx=self.px(1),
+                                   sticky="w")
 
     def ask_login(self, name, message=None):
         """Sign in to the Realm, in our own screen.
@@ -522,6 +893,10 @@ class Overlay:
         FreeRDP would ask for this itself, in a small window of its own, after
         the overlay had already stepped aside for it. Asking here keeps the
         whole handover inside one full-screen surface.
+
+        The cursor starts in the username box when there is no username yet,
+        and in the password box when there is. Return in the username box moves
+        on to the password, and opens only once both are filled.
         """
         self.clear()
         user, password = self.rdp.get(name) or ("", "")
@@ -529,33 +904,45 @@ class Overlay:
         self.rdp_password = tk.StringVar(value=password)
         users, secrets, eyes, status = [], [], [], []
 
-        for pane in self.panes:
-            self.label(pane, name, 26, FG, pady=(0, 2))
-            self.label(pane, "sign in", 12, DIM, pady=(0, 16))
-            entry = tk.Entry(pane, width=26, justify="center",
-                             textvariable=self.rdp_user, bg="#101317", fg=FG,
-                             insertbackground=FG, relief="flat", font=(FONT, 16))
-            entry.pack(ipady=8, pady=6)
-            entry.bind("<Return>", lambda _e: submit())
-            entry.bind("<Button-1>", lambda e: e.widget.focus_set())
-            users.append(entry)
-            self.secret_field(pane, self.rdp_password, secrets, eyes,
-                              lambda _e: submit())
-            status.append(self.label(pane, message or "", 11,
-                                     BAD if message else DIM))
+        def onward(index):
+            if self.rdp_password.get():
+                submit()
+            else:
+                secrets[index].focus_set()
+
+        for index, pane in enumerate(self.panes):
+            self.kicker(pane, "sign in")
+            self.title(pane, name, pady=(0, 14))
+            self.caption(pane, "username")
+            self.field(pane, self.rdp_user, users,
+                       lambda _e, i=index: onward(i))
+            self.caption(pane, "password")
+            self.field(pane, self.rdp_password, secrets, lambda _e: submit(),
+                       secret=True, eyes=eyes)
+            status.append(self.status(pane, message or "",
+                                      BAD if message else DIM))
 
         def submit(_event=None):
+            if not self.rdp_user.get().strip():
+                # Nothing fills the name in any more, so it can be missing.
+                # An empty one is refused by the Realm as a bad password.
+                self.say_on(status, "the username is missing", BAD)
+                users[0].focus_force()
+                return
             if not self.rdp_password.get():
                 return
-            self.rdp[name] = (self.rdp_user.get(), self.rdp_password.get())
+            self.rdp[name] = (self.rdp_user.get().strip(),
+                              self.rdp_password.get())
             self.go("open_remote", name)
 
         for pane in self.panes:
-            self.button(pane, "open", submit, accent=True).pack(pady=14)
-            self.button(pane, "back", self.show_realms).pack()
+            self.button(pane, "open", submit, accent=True, wide=True
+                        ).pack(pady=self.pad((14, 0)))
+            self.button(pane, "back", self.show_realms, ghost=True
+                        ).pack(pady=self.pad((8, 0)))
 
         self.submit_login = submit      # the headless self-check calls this
-        self.focus_widgets = secrets
+        self.focus_widgets = secrets if self.rdp_user.get() else users
         self.claim_focus()
 
     def ask_confirm(self, name, warning, proceed):
@@ -563,11 +950,13 @@ class Overlay:
         make it a second, deliberate press rather than a surprise."""
         self.clear()
         for pane in self.panes:
-            self.label(pane, name, 26, FG, pady=(0, 10))
-            tk.Label(pane, text=warning, bg=BG, fg=BAD, font=(FONT, 12),
-                     wraplength=560, justify="center").pack(pady=(0, 20))
-            self.button(pane, "go on", proceed, accent=True).pack(pady=(0, 8))
-            self.button(pane, "back", self.show_realms).pack()
+            self.kicker(pane, "one more press")
+            self.title(pane, name, pady=(0, 10))
+            self.note(pane, warning, BAD, pady=(0, 22))
+            self.button(pane, "go on", proceed, accent=True, wide=True
+                        ).pack()
+            self.button(pane, "back", self.show_realms, ghost=True
+                        ).pack(pady=self.pad((8, 0)))
         self.focus_widgets = ()
         self.claim_focus()
 
@@ -589,31 +978,41 @@ class Overlay:
                       lambda _r, error: self.go("take_seat", name)
                       if not error else self.show_realms(reason(error)))
 
-        for pane in self.panes:
-            self.label(pane, "new devices", 24, FG, pady=(0, 4))
-            self.label(pane, "decide before the monitors move", 11, DIM, pady=(0, 16))
-            rows = tk.Frame(pane, bg=BG)
-            rows.pack()
+        def rows(inner):
+            surface = inner.cget("bg")
             for index, device in enumerate(unknown):
-                tk.Label(rows, text=device["name"], bg=BG, fg=FG, anchor="w",
-                         font=(FONT, 13), width=30
-                         ).grid(row=index, column=0, sticky="w", pady=5)
+                row = index * 2
+                if index:
+                    self.rule(inner, row - 1, 4)
+                tk.Label(inner, text=device["name"], bg=surface, fg=FG,
+                         anchor="w", font=self.font(14.5)
+                         ).grid(row=row, column=0, sticky="w", pady=self.px(12))
                 about = device["usb"]
                 if device.get("role"):
                     about += "   " + device["role"]
-                tk.Label(rows, text=about, bg=BG, fg=DIM, anchor="w",
-                         font=(FONT, 10), width=24
-                         ).grid(row=index, column=1, sticky="w", padx=8)
-                self.button(rows, "with the monitors",
-                            lambda i=device["id"]: decide(i, "seat"), accent=True
-                            ).grid(row=index, column=2, padx=5)
-                self.button(rows, "leave it alone",
-                            lambda i=device["id"]: decide(i, "never")
-                            ).grid(row=index, column=3, padx=5)
+                tk.Label(inner, text=about, bg=surface, fg=FAINT, anchor="w",
+                         font=self.font(12, mono=True)
+                         ).grid(row=row, column=1, sticky="w",
+                                padx=self.pad((14, 18)))
+                self.button(inner, "with the monitors",
+                            lambda i=device["id"]: decide(i, "seat"),
+                            accent=True, small=True
+                            ).grid(row=row, column=2, padx=self.px(1))
+                self.button(inner, "leave it alone",
+                            lambda i=device["id"]: decide(i, "never"),
+                            small=True
+                            ).grid(row=row, column=3, padx=self.px(1))
+
+        for pane in self.panes:
+            self.kicker(pane, name)
+            self.title(pane, "new devices", pady=(0, 4))
+            self.note(pane, "decide before the monitors move")
+            self.card(pane, rows).pack()
             self.button(pane, "go on without deciding",
                         lambda: self.go("take_seat", name, checked=True)
-                        ).pack(pady=(20, 0))
-            self.button(pane, "back", self.show_realms).pack(pady=(8, 0))
+                        ).pack(pady=self.pad((20, 0)))
+            self.button(pane, "back", self.show_realms, ghost=True
+                        ).pack(pady=self.pad((6, 0)))
         self.focus_widgets = ()
         self.claim_focus()
 
@@ -633,44 +1032,56 @@ class Overlay:
         self.clear()
         choices = info.get("choices") or []
         current = info.get("current", "")
-        for pane in self.panes:
-            self.label(pane, f"desktop for {name}", 24, FG, pady=(0, 4))
-            self.label(pane, "it boots into this, and comes back into it "
-                             "after every restart", 11, DIM, pady=(0, 16))
-            if not choices:
-                tk.Label(pane, text=info.get("detail", "this Realm cannot "
-                                             "choose its desktop"),
-                         bg=BG, fg=BAD, font=(FONT, 12), wraplength=560,
-                         justify="center").pack(pady=(0, 20))
-            rows = tk.Frame(pane, bg=BG)
-            rows.pack()
+
+        def rows(inner):
+            surface = inner.cget("bg")
+            inner.grid_columnconfigure(0, minsize=self.px(170))
             for index, choice in enumerate(choices):
+                row = index * 2
+                if index:
+                    self.rule(inner, row - 1, 4)
                 here = choice["name"] == current
-                tk.Label(rows, text=choice["label"], bg=BG, anchor="w",
-                         fg=FG if choice.get("usable") else DIM,
-                         font=(FONT, 13), width=22
-                         ).grid(row=index, column=0, sticky="w", pady=5)
-                tk.Label(rows, text="now" if here else "", bg=BG, fg=DIM,
-                         font=(FONT, 10), width=5
-                         ).grid(row=index, column=1, sticky="w")
+                tk.Label(inner, text=choice["label"], bg=surface, anchor="w",
+                         fg=FG if choice.get("usable") else FAINT,
+                         font=self.font(14.5)
+                         ).grid(row=row, column=0, sticky="w", pady=self.px(12))
+                tk.Label(inner, text="now" if here else "", bg=surface,
+                         fg=OK, font=self.font(12, mono=True), width=4
+                         ).grid(row=row, column=1, sticky="w")
                 if choice.get("usable"):
-                    tk.Label(rows, text=choice.get("backend", ""), bg=BG,
-                             fg=DIM, font=(FONT, 10), width=10, anchor="w"
-                             ).grid(row=index, column=2, sticky="w", padx=6)
+                    tk.Label(inner, text=choice.get("backend", ""), bg=surface,
+                             fg=FAINT, font=self.font(12, mono=True), width=10,
+                             anchor="w"
+                             ).grid(row=row, column=2, sticky="w",
+                                    padx=self.px(8))
                     if not here:
-                        self.button(rows, "boot into this",
-                                    lambda c=choice["name"]: self.switch(name, c)
-                                    ).grid(row=index, column=3, padx=5)
+                        self.button(inner, "boot into this",
+                                    lambda c=choice["name"]: self.switch(name, c),
+                                    small=True
+                                    ).grid(row=row, column=3, sticky="e")
                 else:
                     # The reason, where its button would have been: a desktop
                     # that cannot be served is not a choice, and saying only
                     # "no" would send somebody looking for a fault.
-                    tk.Label(rows, text=choice.get("why", ""), bg=BG, fg=DIM,
-                             font=(FONT, 10), wraplength=300, justify="left",
-                             anchor="w").grid(row=index, column=2, columnspan=2,
-                                              sticky="w", padx=6)
-            self.label(pane, "switching logs the session out: everything open "
-                             "in it closes", 11, DIM, pady=(18, 0))
+                    tk.Label(inner, text=choice.get("why", ""), bg=surface,
+                             fg=FAINT, font=self.font(12, mono=True),
+                             wraplength=self.px(300), justify="left",
+                             anchor="w"
+                             ).grid(row=row, column=2, columnspan=2,
+                                    sticky="w", padx=self.px(8))
+
+        for pane in self.panes:
+            self.kicker(pane, name)
+            self.title(pane, f"desktop for {name}", pady=(0, 4))
+            self.note(pane, "it boots into this, and comes back into it after "
+                            "every restart")
+            if choices:
+                self.card(pane, rows).pack()
+            else:
+                self.note(pane, info.get("detail", "this Realm cannot choose "
+                                                   "its desktop"), BAD)
+            self.status(pane, "switching logs the session out: everything "
+                              "open in it closes", FAINT, pady=(16, 0))
             # The agent's desktop is not one of the choices above and must not
             # look like one: nothing switches to it, it is already running
             # beside whichever the Realm boots into, and opening it leaves
@@ -680,27 +1091,35 @@ class Overlay:
                 where = agent.get("display", "")
                 what = (agent.get("session") or "").title() or "a desktop"
                 kind = (agent.get("type") or "").upper()
-                self.label(pane, f"this Realm also keeps a desktop of its own "
-                                 f"for an agent: {what} on {kind}, at {where}",
-                           11, DIM, pady=(16, 2))
+                self.status(pane, f"this Realm also keeps a desktop of its own "
+                                  f"for an agent: {what} on {kind}, at {where}",
+                            DIM, pady=(14, 6))
                 if agent.get("running"):
                     self.button(pane, "watch the agent",
-                                lambda: self.go("open_agent", name)
-                                ).pack(pady=(2, 0))
+                                lambda: self.go("open_agent", name), small=True
+                                ).pack()
                 else:
-                    self.label(pane, "it is not running", 11, BAD, pady=(0, 0))
-            self.button(pane, "back", self.show_realms).pack(pady=(14, 0))
+                    self.status(pane, "it is not running", BAD, pady=0)
+            self.button(pane, "back", self.show_realms, ghost=True
+                        ).pack(pady=self.pad((14, 0)))
         self.focus_widgets = ()
         self.claim_focus()
 
-    def switch(self, name, choice):
-        """Carry out the change, reporting while the Realm is away."""
+    def progress(self, name, first):
+        """A Realm's name and one line that keeps saying what it is doing."""
         self.clear()
         lines = []
         for pane in self.panes:
-            self.label(pane, name, 26, FG, pady=(0, 10))
-            lines.append(self.label(pane, f"switching to {choice}\u2026", 12, DIM))
-            self.button(pane, "leave", self.leave).pack(pady=(18, 0))
+            self.kicker(pane, "celephais")
+            self.title(pane, name, pady=(0, 8))
+            lines.append(self.label(pane, first, 13.5, DIM))
+            self.button(pane, "leave", self.leave, ghost=True
+                        ).pack(pady=self.pad((18, 0)))
+        return lines
+
+    def switch(self, name, choice):
+        """Carry out the change, reporting while the Realm is away."""
+        lines = self.progress(name, f"switching to {choice}…")
 
         def say(text):
             self.post(lambda: self.say_on(lines, text))
@@ -729,14 +1148,9 @@ class Overlay:
             if name not in self.rdp:
                 ask = self.hooks.get("rdp_login", lambda _n: ("", ""))
                 self.rdp[name] = tuple(ask(name))
-            if not self.rdp[name][1]:
+            if not all(self.rdp[name]):           # no name, or no password
                 return self.ask_login(name)
-        self.clear()
-        lines = []
-        for pane in self.panes:
-            self.label(pane, name, 26, FG, pady=(0, 10))
-            lines.append(self.label(pane, "starting…", 12, DIM))
-            self.button(pane, "leave", self.leave).pack(pady=(18, 0))
+        lines = self.progress(name, "starting…")
 
         def say(text):
             self.post(lambda: self.say_on(lines, text))

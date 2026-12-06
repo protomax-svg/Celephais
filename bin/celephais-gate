@@ -16,7 +16,7 @@ Settings come from `celephais.vault` next to this file, unlocked by one
 password. If there is no vault yet it falls back to `.env`, for development:
   CORE_URL    default http://127.0.0.1:8080
   CORE_TOKEN  the shared secret Core expects
-  RDP_USER    guest username (default: the local username)
+  RDP_USER    guest username (default: none - the Gate asks for it)
 """
 import argparse
 import contextlib
@@ -508,13 +508,18 @@ def _keep_log(name, text):
 
 
 def realm_login(name):
-    """The sign-in for one Realm. Each Realm has its own account: `work` is
-    served by `workrealm`, `personal` by `max`. One shared RDP_USER is wrong
-    for one of them and the Realm then answers LOGON_FAILURE, which reads like
-    a bad password. A per-Realm key wins over the shared one.
+    """The sign-in for one Realm. Each Realm has its own account, and one
+    shared RDP_USER is wrong for all but one of them: the Realm then answers
+    LOGON_FAILURE, which reads like a bad password. A per-Realm key wins over
+    the shared one.
+
+    Nothing is guessed. The name of whoever is logged in on this machine used
+    to stand in when the vault named nobody, and it is the wrong account on
+    every Realm but one, put in the box as if somebody had chosen it. With no
+    name the sign-in screen starts empty and asks.
     """
     tag = name.upper()
-    return (cfg(f"RDP_USER_{tag}") or cfg("RDP_USER") or getpass.getuser(),
+    return (cfg(f"RDP_USER_{tag}") or cfg("RDP_USER") or "",
             cfg(f"RDP_PASSWORD_{tag}") or cfg("RDP_PASSWORD"))
 
 
@@ -591,7 +596,11 @@ def connect(name, ip, extra, say=None, user="", password="",
             # monitor layout GNOME reads as overlapping, and the Realm drops
             # the session the moment it connects. The client is fullscreen on
             # fixed monitors anyway, so there is nothing to resize.
-            cmd = ([client, f"/v:{target}", f"/u:{user}", "/f"] + span
+            # No user known (the command line, with nothing in the vault):
+            # no /u at all, and FreeRDP asks for the name as well as the
+            # password, rather than being handed an empty one.
+            cmd = ([client, f"/v:{target}"] + ([f"/u:{user}"] if user else [])
+                   + ["/f"] + span
                    + ["/gfx", "/clipboard", "/sound", "/cert:ignore"] + extra)
             if password:
                 # :force silences the graphical prompt as well, so a wrong

@@ -45,7 +45,7 @@ hooks = {
         {"confirm": True, "warning": "the saved desktop cannot be kept"}
         if not confirmed else calls.append(("seat", name)),
     # Each Realm has its own account. Nothing stored here, so it must ask.
-    "rdp_login": lambda name: ({"work": "workrealm"}.get(name, "max"), ""),
+    "rdp_login": lambda name: ({"work": "workrealm"}.get(name, ""), ""),
     "stop": lambda name, say, confirmed=False: calls.append(("stop", name)),
     "release": lambda name, say, confirmed=False: calls.append(("release", name)),
     "devices": lambda: DEVICES,
@@ -149,11 +149,12 @@ try:
     # A password typed under the wrong keyboard layout looks exactly like a
     # password typed wrong, so it has to be possible to look at it.
     eye = [c for c in app.panes[0].winfo_children()
-           if isinstance(c, tkinter.Button) and "key" in str(c.cget("text"))][0]
+           if isinstance(c, tkinter.Button) and c.cget("text") == "show"][0]
     eye.invoke()
     assert all(e.cget("show") == "" for p in app.panes
                for e in p.winfo_children() if isinstance(e, tkinter.Entry)), \
-        "show the key must reveal it on every monitor"
+        "show must reveal the key on every monitor"
+    assert eye.cget("text") == "hide", eye.cget("text")
     eye.invoke()
     assert entry.cget("show") != "", "and hide it again"
     assert app.root.bind_all("<Escape>"), "Esc must be bound"
@@ -197,7 +198,7 @@ try:
     REALMS.append({"realm": "sleepy", "vmid": 202, "power": "ASLEEP", "seat": True,
                    "ip": None})
     app.show_realms()
-    assert pump(app, until=lambda: "asleep  ● on the monitors" in texts(app.panes[0])), \
+    assert pump(app, until=lambda: "asleep · on the monitors" in texts(app.panes[0])), \
         f"the sleeping Realm never appeared: {texts(app.panes[0])}"
     assert texts(app.panes[0]).count("stop") == 2, \
         f"a sleeping Realm has no stop: {texts(app.panes[0])}"
@@ -298,17 +299,52 @@ try:
             del win.attributes                  # back to the class's own
         app.hide()
 
-    # Another Realm is another account. Max signed in to `work` as `workrealm`;
-    # `windows` must not inherit that, or the Realm answers LOGON_FAILURE and
-    # the screen blames the password.
+    # Another Realm is another account. Somebody signed in to `work` as
+    # `workrealm`; `windows` must not inherit that, or the Realm answers
+    # LOGON_FAILURE and the screen blames the password. And nothing stands in
+    # for a name the vault does not have: the box starts empty.
     app.show()
     app.go("open_remote", "windows")
     app.root.update()
     plain = [c for c in app.panes[0].winfo_children()
              if isinstance(c, tkinter.Entry) and not c.cget("show")]
-    assert plain and plain[0].get() == "max", \
-        f"the other Realm's sign-in leaked: {plain[0].get() if plain else None}"
+    assert plain and plain[0].get() == "", \
+        f"a username was filled in for nobody: {plain[0].get() if plain else None}"
+
+    # The keyboard must land in a field, never on the bare window. The focus
+    # grab used to end on the toplevel itself, and nothing could be typed
+    # until a field was clicked. No username yet, so: the username box.
+    def focused():
+        return str(app.root.tk.call("focus", "-lastfor", app.root))
+    pump(app, 0.3)
+    secret = [c for c in app.panes[0].winfo_children()
+              if isinstance(c, tkinter.Entry) and c.cget("show")][0]
+    assert focused() == str(plain[0]), f"the keyboard went to {focused()}"
+    # A click into the other box must stay there. The grab repeats for a
+    # second after the screen appears and used to put the cursor back where
+    # it started, so the click had to be made twice.
+    secret.focus_set()
+    app.claim_focus()
+    pump(app, 0.5)
+    assert focused() == str(secret), \
+        f"the click on the password box was taken back: {focused()}"
+    # Return in the username box goes on to the password, not off to connect.
+    calls.clear()
+    plain[0].focus_set()
+    app.rdp_user.set("someone")
+    plain[0].event_generate("<Return>")
+    app.root.update()
+    assert focused() == str(secret), f"Return did not move on: {focused()}"
+    assert not calls, f"it connected with no password: {calls}"
+    # A password and no username is not enough either: back to the name.
+    app.rdp_user.set("")
+    app.rdp_password.set("pw")
+    app.submit_login()
+    app.root.update()
+    assert focused() == str(plain[0]), f"it did not ask for the name: {focused()}"
+    assert not calls, f"it connected with no username: {calls}"
     app.hide()                  # it deiconified the windows on its way out
+    app.rdp.pop("windows", None)
 
     # A hook that raises SystemExit must still reach the screen. wait_ready and
     # rdp_client both raise it, and `except Exception` used to let it past: the
