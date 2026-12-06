@@ -204,6 +204,17 @@ def check_tsdrop(now, usb_mounted):
     else:
         lines.append("TSDROP → MEGA: nothing switched on")
 
+    if os.path.exists("/etc/systemd/system/celephais-tsdrop-gdrive.timer"):
+        try:
+            g = json.load(open("/var/lib/celephais/tsdrop-gdrive.json"))
+        except (OSError, ValueError):
+            g = None
+        if g is None or now - g.get("time", 0) > 3 * 3600:
+            problems.append("TSDROP → Google Drive: no successful run in the last 3 hours "
+                            "(journalctl -u celephais-tsdrop-gdrive)")
+        else:
+            lines.append(f"TSDROP → Google Drive: ✓ {', '.join(g['selected'])}")
+
     if usb_mounted:
         env = dict(os.environ, RESTIC_REPOSITORY=RESTIC_REPO, RESTIC_PASSWORD_FILE=RESTIC_PASS)
         r = subprocess.run(["restic", "snapshots", "--latest", "1", "--tag", "tsdrop",

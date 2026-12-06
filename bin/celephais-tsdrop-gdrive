@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""Hourly: the password-manager parts of TSDROP, encrypted, to Google Drive.
+
+A second off-site copy next to MEGA, at another company, for the few things
+that cannot be lost: the containers named in CONTAINERS (with their inbox) and
+the authenticator vault. If MEGA closes the account, loses data or locks you
+out, this copy is still there, and the phone is usually signed in to Google
+already, so getting at it does not depend on a password kept in TSDROP.
+
+Its own restic repository (gdrive:celephais-tsdrop) with its own password
+(/etc/celephais/tsdrop-gdrive.pass, keep it on paper). The Google token has
+the drive.file scope: it sees only the files rclone made, not the rest of the
+Drive. Restore, on any computer with restic and rclone:
+
+    rclone config        # new remote "gdrive", type drive, scope drive.file
+    restic -r rclone:gdrive:celephais-tsdrop snapshots
+    restic -r rclone:gdrive:celephais-tsdrop restore latest --target ~/restore
+
+A container named here that no longer exists (renamed, deleted) fails the
+run, so the alert says so instead of the copy quietly going stale.
+"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+DATA = "/mnt/hdd/tsdrop/data"
+CONTAINERS = os.environ.get("TSDROP_GDRIVE_CONTAINERS", "container").split(",")
+STATUS = "/var/lib/celephais/tsdrop-gdrive.json"
+ENV = dict(os.environ,
+           RCLONE_CONFIG="/etc/celephais/rclone.conf",
+           RESTIC_REPOSITORY="rclone:gdrive:celephais-tsdrop",
+           RESTIC_PASSWORD_FILE="/etc/celephais/tsdrop-gdrive.pass",
+           XDG_CACHE_HOME="/var/cache/celephais")
+
+
+def restic(*args):
+    p = subprocess.run(["restic", *args, "--retry-lock", "30m"], env=ENV,
+                       stderr=subprocess.PIPE, text=True)
+    if p.stderr:
+        sys.stderr.write(p.stderr)
+    if p.returncode != 0:
+        why = " | ".join(p.stderr.strip().splitlines()[-4:]) or "no message"
+        raise SystemExit(f"restic {args[0]} failed (exit {p.returncode}): {why}")
+
+
+def selected():
+    by_name = {}
+    chats = os.path.join(DATA, "chats")
+    for cid in os.listdir(chats):
+        try:
+            with open(os.path.join(chats, cid, "chat.json")) as f:
+                by_name.setdefault(json.load(f).get("name"), []).append(cid)
+        except (OSError, ValueError):
+            continue
+    paths, labels = [], []
+    for name in filter(None, (n.strip() for n in CONTAINERS)):
+        ids = by_name.get(name)
+        if not ids:
+            raise SystemExit(f"no TSDROP container named “{name}” (renamed? "
+                             f"set TSDROP_GDRIVE_CONTAINERS in the service)")
+        for cid in ids:
+            paths.append(f"chats/{cid}")
+            if os.path.isdir(os.path.join(DATA, "inbox", cid)):
+                paths.append(f"inbox/{cid}")
+        labels.append(f"“{name}”")
+    if os.path.isdir(os.path.join(DATA, "vault")):
+        paths.append("vault")
+        labels.append("authenticator vault")
+    return paths, labels
+
+
+def main():
+    paths, labels = selected()
+    with tempfile.NamedTemporaryFile("w", delete=False) as f:
+        f.write("".join(os.path.join(DATA, p) + "\0" for p in paths))
+        lst = f.name
+    try:
+        restic("backup", "--quiet", "--tag", "tsdrop", "--files-from-raw", lst,
+               "--group-by", "host,tags", "--skip-if-unchanged")
+    finally:
+        os.unlink(lst)
+    # Megabytes, so keep a long tail: a password changed by mistake months ago
+    # can still be found.
+    prune = ["--prune"] if time.localtime().tm_hour == 3 else []
+    restic("forget", "--quiet", "--tag", "tsdrop", "--group-by", "host,tags",
+           "--keep-hourly", "48", "--keep-daily", "60", "--keep-weekly", "26",
+           "--keep-monthly", "36", *prune)
+    if prune:
+        restic("check", "--read-data")      # a few MB: read every byte back once a day
+    os.makedirs(os.path.dirname(STATUS), exist_ok=True)
+    with open(STATUS, "w") as f:
+        json.dump({"time": time.time(), "selected": labels}, f)
+    print("google drive:", ", ".join(labels))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
