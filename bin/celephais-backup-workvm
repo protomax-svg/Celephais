@@ -1,0 +1,244 @@
+#!/usr/bin/env bash
+# Nightly: what it takes to sit down at another computer and carry on working,
+# from the work VMs, encrypted, to MEGA. Proxmox host, root, from
+# celephais-backup-workvm.timer.
+#
+# Not the VMs themselves - those are 20-30 GB each and go to the USB disk with
+# vzdump. Projects live on the cloud share, which has its own MEGA copy. What
+# is left, and what you would miss on a borrowed laptop, is small:
+#
+#   ~/.ssh                          keys and config
+#   ~/.gitconfig, ~/.config/git
+#   Firefox profiles                logins, cookies, open tabs, bookmarks,
+#                                   extensions, site data (snap and plain)
+#   Chromium / Chrome / Brave       the Default profile and Local State
+#
+# without the caches, which are most of a profile's size and rebuild
+# themselves. ~100-200 MB a VM, and restic stores only what changed.
+#
+# How it gets the files depends on the disk:
+#   host   the disk is readable from here (VM 201, ext4): freeze the guest's
+#          filesystems for a moment, take an LVM-thin snapshot, thaw, mount
+#          the snapshot read-only and read from it. The guest never notices.
+#   guest  the disk is LUKS-encrypted (VM 203): the host cannot and should not
+#          read it. The guest agent snapshots /home (btrfs, read-only, so the
+#          profile is one instant, not a file-by-file smear), packs the list
+#          into a tar in the guest, and the host reads that file out through
+#          the agent. Skipped, not failed, when the VM is off: nothing in it
+#          changed since the last run.
+#
+# Into the cloud share's MEGA repository (celephais-restic), tag workvm, one
+# restic host per VM (work, work2). Same key as the cloud share: one password
+# fewer to keep, and someone holding it can read the cloud share anyway.
+#
+#   restic snapshots --tag workvm
+#   restic restore latest --host work --tag workvm --target ~/restore
+#
+# forget runs here; prune is left to celephais-backup-offsite an hour later,
+# which prunes the whole repository anyway.
+set -euo pipefail
+
+# vmid:restic-host:method
+VMS=${VMS:-"201:work:host 203:work2:guest"}
+export RCLONE_CONFIG=${RCLONE_CONFIG:-/etc/celephais/rclone.conf}
+export RESTIC_REPOSITORY=${RESTIC_REPOSITORY:-rclone:mega:celephais-restic}
+export RESTIC_PASSWORD_FILE=${RESTIC_PASSWORD_FILE:-/etc/celephais/restic-offsite.pass}
+STAGE=${STAGE:-/var/lib/celephais/workvm}
+STATUS=${STATUS:-/var/lib/celephais/workvm.json}
+SELF=$(readlink -f "$0")
+
+# Packs the list below from a directory of home folders ($1) into a tar.zst
+# ($2, - for stdout). Plain sh: it runs on this host and inside the guests.
+# One path per line, relative to each home; missing ones are skipped.
+PACK='
+set -e
+cd "$1"
+list=$(mktemp)
+trap "rm -f $list" EXIT
+for h in */; do
+  h=${h%/}
+  while IFS= read -r p; do
+    [ -n "$p" ] && [ -e "$h/$p" ] && printf "%s\n" "$h/$p"
+  done <<EOF
+.ssh
+.gitconfig
+.config/git
+snap/firefox/common/.mozilla/firefox
+.mozilla/firefox
+.config/mozilla/firefox
+.config/chromium/Default
+.config/chromium/Local State
+.config/google-chrome/Default
+.config/google-chrome/Local State
+.config/BraveSoftware/Brave-Browser/Default
+.config/BraveSoftware/Brave-Browser/Local State
+EOF
+done > "$list"
+[ -s "$list" ] || { echo "nothing to back up under $1" >&2; exit 3; }
+rc=0
+tar --zstd -c -f "$2" --numeric-owner \
+  --exclude=.ssh/agent \
+  --exclude=lock --exclude=.parentlock --exclude=SingletonLock \
+  --exclude=SingletonSocket --exclude=SingletonCookie \
+  --exclude=cache2 --exclude=startupCache --exclude=thumbnails \
+  --exclude=safebrowsing --exclude=minidumps --exclude=crashes \
+  --exclude=datareporting --exclude=saved-telemetry-pings \
+  "--exclude=Crash Reports" "--exclude=Pending Pings" \
+  "--exclude=storage/default/*/cache" "--exclude=storage/temporary" \
+  --exclude=Cache "--exclude=Code Cache" --exclude=GPUCache \
+  --exclude=DawnGraphiteCache --exclude=DawnWebGPUCache \
+  --exclude=GrShaderCache --exclude=ShaderCache \
+  "--exclude=Service Worker/CacheStorage" "--exclude=Service Worker/ScriptCache" \
+  --verbatim-files-from -T "$list" || rc=$?
+# 1 = "file changed as we read it"; from a snapshot that is noise.
+[ $rc -le 1 ]
+'
+
+log() { echo "celephais-backup-workvm: $*" >&2; }
+running() { [ "$(qm status "$1" 2>/dev/null)" = "status: running" ]; }
+agent_up() { timeout 10 qm guest cmd "$1" ping >/dev/null 2>&1; }
+
+# qm guest exec, but failing on a non-zero exit inside the guest.
+gexec() {
+  local vmid=$1 t=$2; shift 2
+  qm guest exec "$vmid" --timeout "$t" -- "$@" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+sys.stderr.write(d.get("err-data", ""))
+sys.exit(0 if d.get("exited") and d.get("exitcode") == 0 else 1)'
+}
+
+# Cleanup steps pile up here and run last-in first-out, on success or error.
+CLEAN=()
+cleanup() { local i; for ((i = ${#CLEAN[@]} - 1; i >= 0; i--)); do eval "${CLEAN[i]}" || true; done; CLEAN=(); }
+
+# host method: tar.zst on stdout, read from a snapshot of the VM's disk.
+from_host() {
+  local vmid=$1 vol dev vg lv snap loop part mnt="" t
+  trap cleanup EXIT
+  vol=$(qm config "$vmid" | awk -F'[ ,]' '/^(scsi|virtio|sata|ide)[0-9]+: / && !/media=cdrom/ {print $2; exit}')
+  dev=$(pvesm path "$vol")
+  vg=$(lvs --noheadings -o vg_name "$dev" | tr -d ' ')
+  lv=$(lvs --noheadings -o lv_name "$dev" | tr -d ' ')
+  snap="$lv-workvm"
+  lvremove -qq -y "$vg/$snap" 2>/dev/null || true
+
+  # Freeze so the snapshot is a clean filesystem, not a crash image. Thaw is
+  # queued before freezing: whatever happens, the guest gets its disk back.
+  if running "$vmid" && agent_up "$vmid"; then
+    CLEAN+=("qm guest cmd $vmid fsfreeze-thaw >/dev/null 2>&1")
+    timeout 60 qm guest cmd "$vmid" fsfreeze-freeze >/dev/null || log "$vmid: freeze failed, taking the snapshot anyway"
+  fi
+  lvcreate -qq -s -n "$snap" "$vg/$lv" >/dev/null
+  CLEAN+=("lvremove -qq -y $vg/$snap")
+  qm guest cmd "$vmid" fsfreeze-thaw >/dev/null 2>&1 || true
+
+  lvchange -qq -ay -K "$vg/$snap"
+  loop=$(losetup -r -P --find --show "/dev/$vg/$snap")
+  CLEAN+=("losetup -d $loop")
+  udevadm settle
+  mnt=$(mktemp -d /run/workvm-XXXX)
+  CLEAN+=("rmdir $mnt")
+  for part in "$loop"p* "$loop"; do
+    [ -b "$part" ] || continue
+    t=$(blkid -o value -s TYPE "$part" || true)
+    case $t in
+      ext4|ext3) mount -o ro,noload "$part" "$mnt" 2>/dev/null || continue ;;
+      xfs)       mount -o ro,norecovery "$part" "$mnt" 2>/dev/null || continue ;;
+      btrfs)     mount -o ro,rescue=nologreplay "$part" "$mnt" 2>/dev/null || continue ;;
+      *) continue ;;
+    esac
+    if [ -d "$mnt/home" ]; then
+      CLEAN+=("umount $mnt")
+      sh -c "$PACK" sh "$mnt/home" -
+      return
+    fi
+    umount "$mnt"
+  done
+  log "$vmid: no partition with /home on $vol"
+  return 1
+}
+
+# guest method: the guest packs, the host reads the file out through the agent.
+from_guest() {
+  local vmid=$1 out=/var/tmp/celephais-workvm.tar.zst
+  trap cleanup EXIT
+  local wrap='
+S=/.celephais-home
+btrfs subvolume delete "$S" >/dev/null 2>&1 || true
+rm -f "$2"
+src=/home
+if [ "$(stat -f -c %T /home)" = btrfs ] && btrfs subvolume snapshot -r /home "$S" >/dev/null; then
+  src=$S
+fi
+rc=0
+sh -c "$1" sh "$src" "$2" || rc=$?
+[ "$src" = /home ] || btrfs subvolume delete "$S" >/dev/null
+exit $rc'
+  CLEAN+=("gexec $vmid 30 rm -f $out")
+  gexec "$vmid" 900 sh -c "$wrap" sh "$PACK" "$out"
+  # guest-file-read hands back base64 in pieces. Proxmox's client slows down
+  # with the square of the piece size: on 24 MB, 256 KB pieces took 13 s,
+  # 4 MB pieces 50 s, 16 MB ones timed out. ~2 MB/s, a minute or two a night.
+  perl -MPVE::QemuServer::Monitor=mon_cmd -MMIME::Base64 -e '
+    my ($vmid, $path) = @ARGV;
+    my $h = mon_cmd($vmid, "guest-file-open", path => $path, mode => "r");
+    binmode STDOUT;
+    while (1) {
+      my $r = mon_cmd($vmid, "guest-file-read", handle => $h, count => 256 << 10, timeout => 60);
+      print decode_base64($r->{"buf-b64"});
+      last if $r->{eof} || !$r->{count};
+    }
+    mon_cmd($vmid, "guest-file-close", handle => $h);
+  ' "$vmid" "$out"
+}
+
+[ -s "$RESTIC_PASSWORD_FILE" ] || { log "no repository key at $RESTIC_PASSWORD_FILE"; exit 1; }
+[ -s "$RCLONE_CONFIG" ] || { log "no rclone config at $RCLONE_CONFIG"; exit 1; }
+
+# The reading half runs as a child of this script: inside an `if` bash ignores
+# set -e, and a half-done snapshot step must stop, not carry on.
+if [ "${1:-}" = --collect ]; then
+  "from_$3" "$2"
+  exit
+fi
+
+RES=""
+failed=0
+for spec in $VMS; do
+  IFS=: read -r vmid name method <<<"$spec"
+  dir="$STAGE/$name"
+  if [ "$method" = guest ] && ! { running "$vmid" && agent_up "$vmid"; }; then
+    log "$name ($vmid): off or no guest agent, skipped"
+    RES+="$name=skipped "
+    continue
+  fi
+  install -d -m 700 "$STAGE"
+  rm -rf "$dir"; mkdir "$dir"
+  # tar keeps mtimes, so restic can skip unchanged files despite the fresh inodes.
+  if "$SELF" --collect "$vmid" "$method" | tar --zstd -x -C "$dir" --numeric-owner --same-owner \
+     && restic backup --quiet --retry-lock 1h --ignore-inode --ignore-ctime \
+          --host "$name" --tag workvm "$dir"; then
+    RES+="$name=$(du -sb "$dir" | cut -f1) "
+    log "$name ($vmid): $(du -sh "$dir" | cut -f1) backed up"
+  else
+    log "$name ($vmid): FAILED"
+    RES+="$name=failed "
+    failed=1
+  fi
+  rm -rf "$dir"
+done
+
+restic forget --quiet --retry-lock 1h --tag workvm --group-by host --keep-daily 7 --keep-weekly 4 || failed=1
+
+# For the morning report, which must not wait on MEGA.
+install -d -m 755 "$(dirname "$STATUS")"
+python3 - "$STATUS" $RES <<'PY'
+import json, sys, time
+vms = {}
+for kv in sys.argv[2:]:
+    k, v = kv.split("=", 1)
+    vms[k] = {"bytes": int(v)} if v.isdigit() else {"state": v}
+json.dump({"time": time.time(), "vms": vms}, open(sys.argv[1], "w"))
+PY
+exit $failed

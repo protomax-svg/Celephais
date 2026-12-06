@@ -32,6 +32,8 @@ RESTIC_PASS = "/etc/celephais/restic-cloud.pass"
 CLOUD_UNIT = "celephais-backup-cloud.service"
 OFFSITE_UNIT = "celephais-backup-offsite.service"
 OFFSITE_STATUS = "/var/lib/celephais/offsite.json"
+WORKVM_UNIT = "celephais-backup-workvm.service"
+WORKVM_STATUS = "/var/lib/celephais/workvm.json"
 MAX_AGE = 26 * 3600            # "last night", with slack for a late run
 MIN_FREE = 150 * 1024**3       # roughly two nights of full guest archives
 
@@ -150,6 +152,29 @@ def check_offsite(now):
     return [], [line]
 
 
+def check_workvm(now):
+    """SSH keys and browser profiles of the work VMs on MEGA. Silent if not installed."""
+    if run("systemctl", "cat", WORKVM_UNIT).returncode != 0:
+        return [], []
+    try:
+        status = json.load(open(WORKVM_STATUS))
+    except (OSError, ValueError):
+        status = {}
+    if now - status.get("time", 0) > MAX_AGE:
+        return [f"Work VM profiles → MEGA: no run in the last 26 hours "
+                f"(journalctl -u {WORKVM_UNIT})"], []
+    problems, parts = [], []
+    for name, v in sorted(status.get("vms", {}).items()):
+        if "bytes" in v:
+            parts.append(f"✓ {name} {v['bytes'] / 1024**2:.0f}M")
+        elif v.get("state") == "skipped":
+            parts.append(f"– {name} off")
+        else:
+            problems.append(f"Work VM profiles → MEGA: {name} failed "
+                            f"(journalctl -u {WORKVM_UNIT})")
+    return problems, [f"Work VM profiles → MEGA: {', '.join(parts) or 'nothing'}"]
+
+
 def check_tsdrop(now, usb_mounted):
     """Laptop mirror, MEGA selection, USB snapshot. Silent if TSDROP is not installed."""
     if not os.path.isdir("/mnt/hdd/tsdrop/data"):
@@ -216,6 +241,10 @@ def main():
                      f"({100 * u.used // u.total}% used)")
 
     p, l = check_offsite(now)
+    problems += p
+    lines += l
+
+    p, l = check_workvm(now)
     problems += p
     lines += l
 
